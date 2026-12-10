@@ -1262,3 +1262,5 @@ mod builtin_class_struct_members_1161;
 mod null_receiver_builtin_names_1139;
 #[path = "classes/static_call_in_param_initializer_1130.rs"]
 mod static_call_in_param_initializer_1130;
+#[path = "classes/type_param_struct_formal_forward.rs"]
+mod type_param_struct_formal_forward;
