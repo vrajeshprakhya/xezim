@@ -291,3 +291,98 @@ endmodule
     );
     assert_eq!(out, ["R 3 3 6 3"]);
 }
+
+/// §6.6.7: a single-driver resolver whose multi-driver `$error` guard is
+/// unreachable at `drivers.size() == 1` still tracks updates cleanly (dead
+/// guard pruned, inlined & collapsed to FastDirectCopy), while a 2-driver net
+/// of the same nettype in the same design keeps the guard active and fires
+/// `$error` exactly once.
+#[test]
+fn single_driver_resolver_prunes_dead_error_guard() {
+    let res = simulate(
+        r#"
+package p;
+  bit rep = 1'b0;
+  function automatic real resolve_single(input real drivers[]);
+    if (drivers.size() == 0) return 0.0;
+    if (drivers.size() > 1 && !rep) begin
+      rep = 1'b1;
+      $error("multi-driver: %0d", drivers.size());
+    end
+    return drivers[0];
+  endfunction
+  nettype real s2r_v with resolve_single;
+endpackage
+module top;
+  import p::*;
+  real a = 0.25, b = 1.5;
+  s2r_v one, two;
+  assign one = a;
+  assign two = a;
+  assign two = b;
+  initial begin
+    #1 $display("R %.2f", one);
+    a = 0.75;
+    #1 $display("R %.2f", one);
+  end
+endmodule
+"#,
+        1_000_000,
+    )
+    .expect("simulate failed");
+    let r_lines: Vec<String> = res
+        .output
+        .iter()
+        .map(|o| o.message.trim().to_string())
+        .filter(|l| l.starts_with("R "))
+        .collect();
+    assert_eq!(r_lines, vec!["R 0.25", "R 0.75"]);
+    let errs = res
+        .output
+        .iter()
+        .filter(|o| o.message.contains("multi-driver: 2"))
+        .count();
+    assert_eq!(errs, 1, "expected exactly one multi-driver $error");
+}
+
+/// §6.6.7 + §7.2: a struct-nettype resolver returning `drivers[0]` directly
+/// after a dead `drivers.size() > 1` guard scalarizes cleanly and tracks
+/// member updates.
+#[test]
+fn struct_resolver_direct_element_return_and_dead_guard() {
+    let out = lines(
+        r#"
+package p;
+  typedef struct { real v; real dv; } pwl_t;
+  bit rep = 1'b0;
+  function automatic pwl_t res_pwl(input pwl_t drivers[]);
+    pwl_t z;
+    z.v = 0.0;
+    z.dv = 0.0;
+    if (drivers.size() == 0) return z;
+    if (drivers.size() > 1 && !rep) begin
+      rep = 1'b1;
+      $error("multi-pwl");
+    end
+    return drivers[0];
+  endfunction
+  nettype pwl_t s2r_pwl with res_pwl;
+endpackage
+module top;
+  import p::*;
+  s2r_pwl n;
+  pwl_t drv;
+  assign n = drv;
+  initial begin
+    drv.v = 0.4;
+    drv.dv = 2.0e9;
+    #1 $display("R %.2f %.2e", n.v, n.dv);
+    drv.v = 1.1;
+    drv.dv = -3.0e9;
+    #1 $display("R %.2f %.2e", n.v, n.dv);
+  end
+endmodule
+"#,
+    );
+    assert_eq!(out, vec!["R 0.40 2.00e+09", "R 1.10 -3.00e+09"]);
+}

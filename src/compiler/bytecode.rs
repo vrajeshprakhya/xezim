@@ -3887,13 +3887,45 @@ impl<'a> BytecodeCompiler<'a> {
         } else {
             args
         };
+        // Dynamic-array formals bound to a fixed-length assignment pattern at
+        // this call site (`drivers[]` of a §6.6.7 resolver): their `.size()` is
+        // statically known here, so dead branches gated on `drivers.size()`
+        // (such as a multi-driver `$error` guard on a 1-driver net) do not
+        // disqualify inlining or emit dead bytecode.
+        let const_array_lens: Vec<(String, usize)> = fd
+            .ports
+            .iter()
+            .zip(args)
+            .filter_map(|(p, a)| {
+                let unsized_in = matches!(
+                    p.dimensions.as_slice(),
+                    [crate::ast::types::UnpackedDimension::Unsized(_)]
+                ) && matches!(p.direction, PortDirection::Input);
+                if unsized_in
+                    && let ExprKind::AssignmentPattern(items) = &a.kind
+                    && (1..=32).contains(&items.len())
+                    && items.iter().all(|it| {
+                        matches!(it, crate::ast::expr::AssignmentPatternItem::Ordered(_))
+                    })
+                {
+                    Some((p.name.name.clone(), items.len()))
+                } else {
+                    None
+                }
+            })
+            .collect();
         // Whether the callee may be inlined: decided at most once, for the
         // delegation shape below or the inline path after it.
         let mut fn_pure_memo: Option<bool> = None;
         let mut fn_pure = |me: &Self| -> bool {
             *fn_pure_memo.get_or_insert_with(|| {
                 let ext = me.callee_ext_reads_ok(&name);
-                me.fn_is_pure_in_ext(&fd, name.rsplit_once('.').map(|(p, _)| p), ext)
+                me.fn_is_pure_in_ext_with_lens(
+                    &fd,
+                    name.rsplit_once('.').map(|(p, _)| p),
+                    ext,
+                    &const_array_lens,
+                )
             })
         };
         // class-perf delegation: a callee that cannot be INLINED (impure, or
@@ -7519,36 +7551,205 @@ impl<'a> BytecodeCompiler<'a> {
         prefix: Option<&str>,
         allow_ext_reads: bool,
     ) -> bool {
+        self.fn_is_pure_in_ext_with_lens(fd, prefix, allow_ext_reads, &[])
+    }
+
+    fn fn_is_pure_in_ext_with_lens(
+        &self,
+        fd: &FunctionDeclaration,
+        prefix: Option<&str>,
+        allow_ext_reads: bool,
+        const_array_lens: &[(String, usize)],
+    ) -> bool {
         const MAX_PURITY_DEPTH: u32 = 8;
         if self.purity_depth.get() >= MAX_PURITY_DEPTH {
             self.purity_cut.set(true);
             return false;
         }
-        let facts = self.method_admission.as_ref().map(|a| &a.fn_facts);
-        let key = (
-            fd.name.name.name.clone(),
-            fd.span.start,
-            fd.span.end,
-            prefix.map(str::to_string),
-            allow_ext_reads,
-        );
-        if let Some(hit) = facts.and_then(|f| f.pure.borrow().get(&key).copied()) {
+        // Only consult/populate the call-site-agnostic cache when no
+        // call-site array lengths are specializing dead branches.
+        let use_cache = const_array_lens.is_empty();
+        let facts = use_cache
+            .then(|| self.method_admission.as_ref().map(|a| &a.fn_facts))
+            .flatten();
+        let key = use_cache.then(|| {
+            (
+                fd.name.name.name.clone(),
+                fd.span.start,
+                fd.span.end,
+                prefix.map(str::to_string),
+                allow_ext_reads,
+            )
+        });
+        if let (Some(f), Some(k)) = (facts, key.as_ref())
+            && let Some(hit) = f.pure.borrow().get(k).copied()
+        {
             return hit;
         }
         let outer_cut = self.purity_cut.replace(false);
         self.purity_depth.set(self.purity_depth.get() + 1);
-        let ok = self.fn_is_pure_in_inner(fd, prefix, allow_ext_reads);
+        let ok = self.fn_is_pure_in_inner(fd, prefix, allow_ext_reads, const_array_lens);
         self.purity_depth.set(self.purity_depth.get() - 1);
         let cut = self.purity_cut.get();
         // `true` holds at any depth; `false` only when no nested check was
         // cut off by the depth limit (asked again higher up, it could pass).
         if (ok || !cut)
-            && let Some(f) = facts
+            && let (Some(f), Some(k)) = (facts, key)
         {
-            f.pure.borrow_mut().insert(key, ok);
+            f.pure.borrow_mut().insert(k, ok);
         }
         self.purity_cut.set(outer_cut || cut);
         ok
+    }
+
+    /// Match `arr.size()` / `arr.num()` where `arr` has a known compile-time
+    /// length (dynamic-array formal bound to a fixed assignment pattern).
+    fn const_array_size_expr(e: &Expression, array_lens: &[(String, usize)]) -> Option<i64> {
+        if array_lens.is_empty() {
+            return None;
+        }
+        match &e.kind {
+            ExprKind::Call { func, args } if args.is_empty() => {
+                let ExprKind::MemberAccess { expr: base, member } = &func.kind else {
+                    return None;
+                };
+                if !matches!(member.name.as_str(), "size" | "num") {
+                    return None;
+                }
+                let ExprKind::Ident(h) = &base.kind else {
+                    return None;
+                };
+                if h.root.is_some() || h.path.len() != 1 || !h.path[0].selects.is_empty() {
+                    return None;
+                }
+                let name = h.path[0].name.name.as_str();
+                array_lens
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, len)| *len as i64)
+            }
+            ExprKind::Ident(h)
+                if h.root.is_none()
+                    && h.path.len() == 2
+                    && h.path[0].selects.is_empty()
+                    && h.path[1].selects.is_empty()
+                    && matches!(h.path[1].name.name.as_str(), "size" | "num") =>
+            {
+                let name = h.path[0].name.name.as_str();
+                array_lens
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, len)| *len as i64)
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluate a side-effect-free integer expression whose only variables are
+    /// known constant array lengths (e.g. `drivers.size()`).
+    fn eval_static_i64_with_lens(e: &Expression, array_lens: &[(String, usize)]) -> Option<i64> {
+        use crate::ast::expr::{BinaryOp, NumberBase, NumberLiteral, UnaryOp};
+        if let Some(n) = Self::const_array_size_expr(e, array_lens) {
+            return Some(n);
+        }
+        match &e.kind {
+            ExprKind::Paren(inner) => Self::eval_static_i64_with_lens(inner, array_lens),
+            ExprKind::Number(NumberLiteral::Integer { base, value, .. }) => {
+                let clean: String = value.chars().filter(|&c| c != '_').collect();
+                if clean.is_empty()
+                    || clean
+                        .chars()
+                        .any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?'))
+                {
+                    return None;
+                }
+                let radix = match base {
+                    NumberBase::Binary => 2,
+                    NumberBase::Octal => 8,
+                    NumberBase::Decimal => 10,
+                    NumberBase::Hex => 16,
+                };
+                i64::from_str_radix(&clean, radix).ok()
+            }
+            ExprKind::Unary { op, operand } => {
+                let v = Self::eval_static_i64_with_lens(operand, array_lens)?;
+                match op {
+                    UnaryOp::Plus => Some(v),
+                    UnaryOp::Minus => v.checked_neg(),
+                    _ => None,
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                let l = Self::eval_static_i64_with_lens(left, array_lens)?;
+                let r = Self::eval_static_i64_with_lens(right, array_lens)?;
+                match op {
+                    BinaryOp::Add => l.checked_add(r),
+                    BinaryOp::Sub => l.checked_sub(r),
+                    BinaryOp::Mul => l.checked_mul(r),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Statically decide a boolean condition from integer constants and known
+    /// array lengths, honoring §11.4.7 short-circuit `&&` / `||` so
+    /// `drivers.size() > 1 && !flag` folds to `Some(false)` when size == 1
+    /// without inspecting `flag`.
+    fn eval_static_bool_with_lens(e: &Expression, array_lens: &[(String, usize)]) -> Option<bool> {
+        use crate::ast::expr::{BinaryOp, UnaryOp};
+        match &e.kind {
+            ExprKind::Paren(inner) => Self::eval_static_bool_with_lens(inner, array_lens),
+            ExprKind::Unary {
+                op: UnaryOp::LogNot,
+                operand,
+            } => Self::eval_static_bool_with_lens(operand, array_lens).map(|b| !b),
+            ExprKind::Binary {
+                op: BinaryOp::LogAnd,
+                left,
+                right,
+            } => match Self::eval_static_bool_with_lens(left, array_lens) {
+                Some(false) => Some(false),
+                Some(true) => Self::eval_static_bool_with_lens(right, array_lens),
+                None => None,
+            },
+            ExprKind::Binary {
+                op: BinaryOp::LogOr,
+                left,
+                right,
+            } => match Self::eval_static_bool_with_lens(left, array_lens) {
+                Some(true) => Some(true),
+                Some(false) => Self::eval_static_bool_with_lens(right, array_lens),
+                None => None,
+            },
+            ExprKind::Binary { op, left, right }
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Neq
+                        | BinaryOp::CaseEq
+                        | BinaryOp::CaseNeq
+                        | BinaryOp::Lt
+                        | BinaryOp::Leq
+                        | BinaryOp::Gt
+                        | BinaryOp::Geq
+                ) =>
+            {
+                let l = Self::eval_static_i64_with_lens(left, array_lens)?;
+                let r = Self::eval_static_i64_with_lens(right, array_lens)?;
+                Some(match op {
+                    BinaryOp::Eq | BinaryOp::CaseEq => l == r,
+                    BinaryOp::Neq | BinaryOp::CaseNeq => l != r,
+                    BinaryOp::Lt => l < r,
+                    BinaryOp::Leq => l <= r,
+                    BinaryOp::Gt => l > r,
+                    BinaryOp::Geq => l >= r,
+                    _ => unreachable!(),
+                })
+            }
+            _ => Self::eval_static_i64_with_lens(e, array_lens).map(|v| v != 0),
+        }
     }
 
     /// `compile_pure_call`'s external-read admission: a callee with no
@@ -7576,6 +7777,7 @@ impl<'a> BytecodeCompiler<'a> {
         fd: &FunctionDeclaration,
         prefix: Option<&str>,
         allow_ext_reads: bool,
+        const_array_lens: &[(String, usize)],
     ) -> bool {
         // A DPI IMPORT function (`import "DPI-C" function string f(...);`)
         // has NO body: it is a foreign call the compiled path cannot inline
@@ -7608,7 +7810,11 @@ impl<'a> BytecodeCompiler<'a> {
             bound: &HashSet<String>,
             me: &BytecodeCompiler,
             ext: bool,
+            array_lens: &[(String, usize)],
         ) -> bool {
+            if BytecodeCompiler::const_array_size_expr(e, array_lens).is_some() {
+                return true;
+            }
             match &e.kind {
                 ExprKind::Ident(h) => {
                     if h.path.len() != 1 {
@@ -7623,9 +7829,11 @@ impl<'a> BytecodeCompiler<'a> {
                         // segments; it is function-local when the head is
                         // bound (the return variable or a formal).
                         return bound.contains(&h.path[0].name.name)
-                            && h.path
-                                .iter()
-                                .all(|seg| seg.selects.iter().all(|x| expr_ok(x, bound, me, ext)));
+                            && h.path.iter().all(|seg| {
+                                seg.selects
+                                    .iter()
+                                    .all(|x| expr_ok(x, bound, me, ext, array_lens))
+                            });
                     }
                     let n = &h.path[0].name.name;
                     // A dotted name is only acceptable when it is one of the
@@ -7648,37 +7856,41 @@ impl<'a> BytecodeCompiler<'a> {
                         && h.path[0]
                             .selects
                             .iter()
-                            .all(|sel| expr_ok(sel, bound, me, ext))
+                            .all(|sel| expr_ok(sel, bound, me, ext, array_lens))
                 }
                 ExprKind::Number(_) | ExprKind::StringLiteral(_) => true,
-                ExprKind::Paren(i) => expr_ok(i, bound, me, ext),
-                ExprKind::Unary { operand, .. } => expr_ok(operand, bound, me, ext),
+                ExprKind::Paren(i) => expr_ok(i, bound, me, ext, array_lens),
+                ExprKind::Unary { operand, .. } => expr_ok(operand, bound, me, ext, array_lens),
                 ExprKind::Binary { left, right, .. } => {
-                    expr_ok(left, bound, me, ext) && expr_ok(right, bound, me, ext)
+                    expr_ok(left, bound, me, ext, array_lens)
+                        && expr_ok(right, bound, me, ext, array_lens)
                 }
                 ExprKind::Conditional {
                     condition,
                     then_expr,
                     else_expr,
                 } => {
-                    expr_ok(condition, bound, me, ext)
-                        && expr_ok(then_expr, bound, me, ext)
-                        && expr_ok(else_expr, bound, me, ext)
+                    expr_ok(condition, bound, me, ext, array_lens)
+                        && expr_ok(then_expr, bound, me, ext, array_lens)
+                        && expr_ok(else_expr, bound, me, ext, array_lens)
                 }
-                ExprKind::Concatenation(parts) => parts.iter().all(|p| expr_ok(p, bound, me, ext)),
+                ExprKind::Concatenation(parts) => {
+                    parts.iter().all(|p| expr_ok(p, bound, me, ext, array_lens))
+                }
                 ExprKind::Replication { count, exprs } => {
-                    expr_ok(count, bound, me, ext)
-                        && exprs.iter().all(|p| expr_ok(p, bound, me, ext))
+                    expr_ok(count, bound, me, ext, array_lens)
+                        && exprs.iter().all(|p| expr_ok(p, bound, me, ext, array_lens))
                 }
                 ExprKind::Index { expr, index } => {
-                    expr_ok(expr, bound, me, ext) && expr_ok(index, bound, me, ext)
+                    expr_ok(expr, bound, me, ext, array_lens)
+                        && expr_ok(index, bound, me, ext, array_lens)
                 }
                 ExprKind::RangeSelect {
                     expr, left, right, ..
                 } => {
-                    expr_ok(expr, bound, me, ext)
-                        && expr_ok(left, bound, me, ext)
-                        && expr_ok(right, bound, me, ext)
+                    expr_ok(expr, bound, me, ext, array_lens)
+                        && expr_ok(left, bound, me, ext, array_lens)
+                        && expr_ok(right, bound, me, ext, array_lens)
                 }
                 // A nested call keeps the function pure iff the CALLEE is
                 // itself pure-in-arguments and every argument is. AES's
@@ -7698,12 +7910,15 @@ impl<'a> BytecodeCompiler<'a> {
                         name.as_str(),
                         "$__xz_named_cast" | "$__xz_size_cast" | "$__xz_type_cast"
                     ) {
-                        return args.iter().skip(1).all(|a| expr_ok(a, bound, me, ext));
+                        return args
+                            .iter()
+                            .skip(1)
+                            .all(|a| expr_ok(a, bound, me, ext, array_lens));
                     }
                     matches!(
                         name.as_str(),
                         "$sformatf" | "$psprintf" | "$signed" | "$unsigned"
-                    ) && args.iter().all(|a| expr_ok(a, bound, me, ext))
+                    ) && args.iter().all(|a| expr_ok(a, bound, me, ext, array_lens))
                 }
                 ExprKind::Call { func, args } => {
                     let ExprKind::Ident(h) = &func.kind else {
@@ -7748,7 +7963,7 @@ impl<'a> BytecodeCompiler<'a> {
                             .all(|p| matches!(p.direction, PortDirection::Input));
                         let scalar_ports = fd2.ports.iter().all(|p| p.dimensions.is_empty());
                         let arity_le = fd2.ports.len() >= args.len();
-                        let args_ok = args.iter().all(|a| expr_ok(a, bound, me, ext));
+                        let args_ok = args.iter().all(|a| expr_ok(a, bound, me, ext, array_lens));
                         return input_only
                             && args_ok
                             // Delegation (CallFreeFunction) exists in method
@@ -7778,7 +7993,7 @@ impl<'a> BytecodeCompiler<'a> {
                     let args = normalized.as_deref().unwrap_or(args);
                     idf.ports.len() == args.len()
                         && idf.ports.iter().zip(args).all(|(p, a)| match p.direction {
-                            PortDirection::Input => expr_ok(a, bound, me, ext),
+                            PortDirection::Input => expr_ok(a, bound, me, ext, array_lens),
                             PortDirection::Output => matches!(
                                 &a.kind,
                                 ExprKind::Ident(h)
@@ -7798,17 +8013,19 @@ impl<'a> BytecodeCompiler<'a> {
                 // is the function's own return variable or a formal -- both
                 // bound, so this stays function-local. Inside a function body
                 // the member access is NOT collapsed to a dotted Ident.
-                ExprKind::MemberAccess { expr, .. } => expr_ok(expr, bound, me, ext),
+                ExprKind::MemberAccess { expr, .. } => expr_ok(expr, bound, me, ext, array_lens),
                 ExprKind::AssignmentPattern(items) => {
                     use crate::ast::expr::AssignmentPatternItem as It;
                     items.iter().all(|it| match it {
                         It::Named(_, e) | It::Ordered(e) | It::Default(e) => {
-                            expr_ok(e, bound, me, ext)
+                            expr_ok(e, bound, me, ext, array_lens)
                         }
                         _ => false,
                     })
                 }
-                ExprKind::TypedPattern { pattern, .. } => expr_ok(pattern, bound, me, ext),
+                ExprKind::TypedPattern { pattern, .. } => {
+                    expr_ok(pattern, bound, me, ext, array_lens)
+                }
                 _ => false,
             }
         }
@@ -7817,6 +8034,7 @@ impl<'a> BytecodeCompiler<'a> {
             bound: &mut HashSet<String>,
             me: &BytecodeCompiler,
             ext: bool,
+            array_lens: &[(String, usize)],
         ) -> bool {
             match &st.kind {
                 StatementKind::Null => true,
@@ -7829,7 +8047,7 @@ impl<'a> BytecodeCompiler<'a> {
                 StatementKind::VarDecl { declarators, .. } => {
                     for d in declarators {
                         if let Some(e) = &d.init {
-                            if !expr_ok(e, bound, me, ext) {
+                            if !expr_ok(e, bound, me, ext, array_lens) {
                                 return false;
                             }
                         }
@@ -7843,9 +8061,12 @@ impl<'a> BytecodeCompiler<'a> {
                     // element target (`row[n] = …`) is a bound name with a
                     // select, which the strict Ident arm accepts; only the
                     // INDEX may use ext reads.
-                    expr_ok(lvalue, bound, me, false) && expr_ok(rvalue, bound, me, ext)
+                    expr_ok(lvalue, bound, me, false, array_lens)
+                        && expr_ok(rvalue, bound, me, ext, array_lens)
                 }
-                StatementKind::Return(e) => e.as_ref().is_none_or(|e| expr_ok(e, bound, me, ext)),
+                StatementKind::Return(e) => e
+                    .as_ref()
+                    .is_none_or(|e| expr_ok(e, bound, me, ext, array_lens)),
                 // A void call in statement position (`uvm_report_error(...)`)
                 // is as pure as the expression walker says: an inlinable,
                 // delegatable (scalar-input) or DPI-import callee is a leaf.
@@ -7855,19 +8076,22 @@ impl<'a> BytecodeCompiler<'a> {
                     while let ExprKind::Paren(inner) = &e.kind {
                         e = inner;
                     }
-                    expr_ok(e, bound, me, ext)
+                    expr_ok(e, bound, me, ext, array_lens)
                 }
                 StatementKind::While { condition, body } => {
                     // Same gap as the Foreach arm (issue #146): no arm meant
                     // `_ => false`, branding a pure while-loop helper
                     // (popcnt-style) impure.
-                    expr_ok(condition, bound, me, ext) && stmt_ok(body, &mut bound.clone(), me, ext)
+                    expr_ok(condition, bound, me, ext, array_lens)
+                        && stmt_ok(body, &mut bound.clone(), me, ext, array_lens)
                 }
                 StatementKind::DoWhile { body, condition } => {
-                    expr_ok(condition, bound, me, ext) && stmt_ok(body, &mut bound.clone(), me, ext)
+                    expr_ok(condition, bound, me, ext, array_lens)
+                        && stmt_ok(body, &mut bound.clone(), me, ext, array_lens)
                 }
                 StatementKind::Repeat { count, body } => {
-                    expr_ok(count, bound, me, ext) && stmt_ok(body, &mut bound.clone(), me, ext)
+                    expr_ok(count, bound, me, ext, array_lens)
+                        && stmt_ok(body, &mut bound.clone(), me, ext, array_lens)
                 }
                 // §12.7: control flow only; reads nothing, writes nothing.
                 StatementKind::Break | StatementKind::Continue => true,
@@ -7877,33 +8101,41 @@ impl<'a> BytecodeCompiler<'a> {
                     // as free module names and every resolver body using
                     // `foreach (drivers[i])` was branded impure (the
                     // Expr_Call_impure half of issue #137).
-                    if !expr_ok(array, bound, me, ext) {
+                    if !expr_ok(array, bound, me, ext, array_lens) {
                         return false;
                     }
                     let mut inner = bound.clone();
                     for v in vars.iter().flatten() {
                         inner.insert(v.name.clone());
                     }
-                    stmt_ok(body, &mut inner, me, ext)
+                    stmt_ok(body, &mut inner, me, ext, array_lens)
                 }
                 StatementKind::SeqBlock { stmts, .. } => {
                     // A block's declarations are visible to the statements that
                     // FOLLOW them, so thread one scope through the sequence.
                     let mut inner = bound.clone();
-                    stmts.iter().all(|s| stmt_ok(s, &mut inner, me, ext))
+                    stmts
+                        .iter()
+                        .all(|s| stmt_ok(s, &mut inner, me, ext, array_lens))
                 }
                 StatementKind::If {
                     condition,
                     then_stmt,
                     else_stmt,
                     ..
-                } => {
-                    expr_ok(condition, bound, me, ext)
-                        && stmt_ok(then_stmt, &mut bound.clone(), me, ext)
-                        && else_stmt
-                            .as_ref()
-                            .is_none_or(|e| stmt_ok(e, &mut bound.clone(), me, ext))
-                }
+                } => match BytecodeCompiler::eval_static_bool_with_lens(condition, array_lens) {
+                    Some(false) => else_stmt
+                        .as_ref()
+                        .is_none_or(|e| stmt_ok(e, &mut bound.clone(), me, ext, array_lens)),
+                    Some(true) => stmt_ok(then_stmt, &mut bound.clone(), me, ext, array_lens),
+                    None => {
+                        expr_ok(condition, bound, me, ext, array_lens)
+                            && stmt_ok(then_stmt, &mut bound.clone(), me, ext, array_lens)
+                            && else_stmt
+                                .as_ref()
+                                .is_none_or(|e| stmt_ok(e, &mut bound.clone(), me, ext, array_lens))
+                    }
+                },
                 StatementKind::For {
                     init,
                     condition,
@@ -7914,14 +8146,14 @@ impl<'a> BytecodeCompiler<'a> {
                     for fi in init {
                         match fi {
                             ForInit::VarDecl { name, init, .. } => {
-                                if !expr_ok(init, &inner, me, ext) {
+                                if !expr_ok(init, &inner, me, ext, array_lens) {
                                     return false;
                                 }
                                 inner.insert(name.name.clone());
                             }
                             ForInit::Assign { lvalue, rvalue } => {
-                                if !expr_ok(lvalue, &inner, me, false)
-                                    || !expr_ok(rvalue, &inner, me, ext)
+                                if !expr_ok(lvalue, &inner, me, false, array_lens)
+                                    || !expr_ok(rvalue, &inner, me, ext, array_lens)
                                 {
                                     return false;
                                 }
@@ -7930,9 +8162,9 @@ impl<'a> BytecodeCompiler<'a> {
                     }
                     condition
                         .as_ref()
-                        .is_none_or(|c| expr_ok(c, &inner, me, ext))
-                        && step.iter().all(|e| expr_ok(e, &inner, me, ext))
-                        && stmt_ok(body, &mut inner, me, ext)
+                        .is_none_or(|c| expr_ok(c, &inner, me, ext, array_lens))
+                        && step.iter().all(|e| expr_ok(e, &inner, me, ext, array_lens))
+                        && stmt_ok(body, &mut inner, me, ext, array_lens)
                 }
                 // case/casez/casex — the shape of virtually every decode
                 // helper (`assign x = f(op)` over a big casez). Leaving this
@@ -7940,12 +8172,15 @@ impl<'a> BytecodeCompiler<'a> {
                 // enclosing assign on the AST interpreter. The `matches`
                 // pattern/guard form stays conservative.
                 StatementKind::Case { expr, items, .. } => {
-                    expr_ok(expr, bound, me, ext)
+                    expr_ok(expr, bound, me, ext, array_lens)
                         && items.iter().all(|it| {
                             it.pattern.is_none()
                                 && it.guard.is_none()
-                                && it.patterns.iter().all(|p| expr_ok(p, bound, me, ext))
-                                && stmt_ok(&it.stmt, &mut bound.clone(), me, ext)
+                                && it
+                                    .patterns
+                                    .iter()
+                                    .all(|p| expr_ok(p, bound, me, ext, array_lens))
+                                && stmt_ok(&it.stmt, &mut bound.clone(), me, ext, array_lens)
                         })
                 }
                 _ => false,
@@ -7954,7 +8189,7 @@ impl<'a> BytecodeCompiler<'a> {
         let mut scope = bound;
         fd.items
             .iter()
-            .all(|st| stmt_ok(st, &mut scope, self, allow_ext_reads))
+            .all(|st| stmt_ok(st, &mut scope, self, allow_ext_reads, const_array_lens))
     }
 
     /// §6.18/§26.3: resolve a concrete alias in its declaring scope. A
@@ -14295,6 +14530,25 @@ impl<'a> BytecodeCompiler<'a> {
                 if matches!(condition.kind, ExprKind::Matches { .. }) {
                     return false;
                 }
+                // Prune statically-decided branches (such as `drivers.size() > 1
+                // && !reported` inside an inlined 1-driver §6.6.7 resolver) so
+                // dead impure statements never emit bytecode or bail compilation.
+                let arr_lens: Vec<(String, usize)> = self
+                    .local_var_array
+                    .iter()
+                    .map(|(k, ab)| (k.clone(), ab.regs.len()))
+                    .collect();
+                match Self::eval_static_bool_with_lens(condition, &arr_lens) {
+                    Some(false) => {
+                        return else_stmt
+                            .as_ref()
+                            .is_none_or(|el| self.compile_stmt(el));
+                    }
+                    Some(true) => {
+                        return self.compile_stmt(then_stmt);
+                    }
+                    None => {}
+                }
                 if let Some(cond_reg) = self.compile_expr(condition, 0) {
                     let branch_idx = self.insns.len();
                     self.emit(Insn::BranchIfFalse(cond_reg, 0)); // placeholder target
@@ -18953,6 +19207,25 @@ impl<'a> BytecodeCompiler<'a> {
                     self.next_reg = call_next;
                     self.bail("Expr_Call_static_scope");
                     return None;
+                }
+                // §7.5.2: `drivers.size()` / `drivers.num()` on a dynamic-array
+                // formal bound to a fixed assignment pattern of length N.
+                if !self.local_var_array.is_empty()
+                    && args.is_empty()
+                    && let ExprKind::MemberAccess { expr: base, member } = &func.kind
+                    && matches!(member.name.as_str(), "size" | "num")
+                    && let ExprKind::Ident(h) = &base.kind
+                    && h.root.is_none()
+                    && h.path.len() == 1
+                    && h.path[0].selects.is_empty()
+                    && let Some(len) = self
+                        .local_var_array
+                        .get(h.path[0].name.name.as_str())
+                        .map(|ab| ab.regs.len() as u64)
+                {
+                    let dest = self.alloc_reg();
+                    self.emit(Insn::LoadConst(dest, Box::new(Value::from_u64(len, 32))));
+                    return Some(dest);
                 }
                 if let Some(r) = self.compile_string_method(func, args, expr.span) {
                     return Some(r);

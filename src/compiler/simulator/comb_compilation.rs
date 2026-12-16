@@ -1285,8 +1285,18 @@ impl Simulator {
                     compiler.emit_cov_hit(c);
                 }
                 if compiler.compile_cont_assign(&ca.rhs, dst_id, width) {
-                    CombItem::CompiledContAssign {
-                        compiled: compiler.finish(),
+                    let compiled = compiler.finish();
+                    // Collapse a straight-line identity copy (such as a 1-driver
+                    // §6.6.7 resolver whose dead multi-driver guard was pruned
+                    // down to `return drivers[0]`) to FastDirectCopy so it runs
+                    // at plain wire/wreal speed without VM dispatch.
+                    if cov_counter.is_none()
+                        && let Some(src_id) =
+                            self.try_collapse_compiled_direct_copy(&compiled, dst_id, width)
+                    {
+                        CombItem::FastDirectCopy { dst_id, src_id }
+                    } else {
+                        CombItem::CompiledContAssign { compiled }
                     }
                 } else {
                     if std::env::var("XEZIM_COMPILE_FAIL_STATS").is_ok()
@@ -5412,5 +5422,132 @@ impl Simulator {
                 })
                 .collect(),
         )
+    }
+
+    /// Recognize a compiled continuous assignment that reduces to an
+    /// unconditional identity copy `dst_id = src_id` (same width <= 64, same
+    /// real-ness, no specify path delay, no other side effects) — the exact
+    /// bytecode emitted by a 1-driver §6.6.7 resolver once dead `drivers.size()`
+    /// guards are pruned.
+    fn try_collapse_compiled_direct_copy(
+        &self,
+        compiled: &super::bytecode::CompiledBlock,
+        dst_id: usize,
+        width: u32,
+    ) -> Option<usize> {
+        use super::bytecode::Insn;
+        if width > 64 {
+            return None;
+        }
+        if self
+            .module_paths
+            .as_ref()
+            .is_some_and(|mp| mp.is_path_net(dst_id))
+        {
+            return None;
+        }
+        let nregs = (compiled.num_regs as usize).max(1);
+        let mut reg_src: Vec<Option<usize>> = vec![None; nregs];
+        let mut reg_one_f64: Vec<bool> = vec![false; nregs];
+        let mut written_src: Option<usize> = None;
+        let insns = &compiled.instructions;
+        let mut pc = 0usize;
+        let mut steps = 0usize;
+        while pc < insns.len() {
+            steps += 1;
+            if steps > insns.len() + 1 {
+                return None;
+            }
+            match &insns[pc] {
+                Insn::Nop => pc += 1,
+                Insn::LoadSignal(dest, sig) => {
+                    let d = *dest as usize;
+                    if d >= nregs {
+                        return None;
+                    }
+                    reg_src[d] = Some(*sig as usize);
+                    reg_one_f64[d] = false;
+                    pc += 1;
+                }
+                Insn::LoadConst(dest, val) => {
+                    let d = *dest as usize;
+                    if d >= nregs {
+                        return None;
+                    }
+                    reg_src[d] = None;
+                    reg_one_f64[d] = val.is_real && val.to_f64() == 1.0;
+                    pc += 1;
+                }
+                Insn::Move(dest, src) => {
+                    let (d, s) = (*dest as usize, *src as usize);
+                    if d >= nregs || s >= nregs {
+                        return None;
+                    }
+                    reg_src[d] = reg_src[s];
+                    reg_one_f64[d] = reg_one_f64[s];
+                    pc += 1;
+                }
+                Insn::Resize(reg, w) => {
+                    let r = *reg as usize;
+                    if r >= nregs {
+                        return None;
+                    }
+                    if *w != width {
+                        reg_src[r] = None;
+                    }
+                    reg_one_f64[r] = false;
+                    pc += 1;
+                }
+                Insn::Mul(dest, lhs, rhs) => {
+                    // `emit_to_real` multiplies a real formal by 1.0; when the
+                    // source signal is already `real`, `x * 1.0` is identity.
+                    let (d, l, r) = (*dest as usize, *lhs as usize, *rhs as usize);
+                    if d >= nregs || l >= nregs || r >= nregs {
+                        return None;
+                    }
+                    let src = if reg_one_f64[r] {
+                        reg_src[l]
+                    } else if reg_one_f64[l] {
+                        reg_src[r]
+                    } else {
+                        return None;
+                    };
+                    let sid = src?;
+                    if !self.signal_table.get(sid).is_some_and(|v| v.is_real) {
+                        return None;
+                    }
+                    reg_src[d] = Some(sid);
+                    reg_one_f64[d] = false;
+                    pc += 1;
+                }
+                Insn::Jump(target) => {
+                    let t = *target as usize;
+                    if t <= pc || t > insns.len() {
+                        return None;
+                    }
+                    pc = t;
+                }
+                Insn::BlockingAssign(sig, val_reg, w) => {
+                    let r = *val_reg as usize;
+                    if *sig as usize != dst_id || *w != width || written_src.is_some() || r >= nregs
+                    {
+                        return None;
+                    }
+                    written_src = Some(reg_src[r]?);
+                    pc += 1;
+                }
+                _ => return None,
+            }
+        }
+        let src_id = written_src?;
+        if src_id == dst_id || self.signal_widths.get(src_id).copied() != Some(width) {
+            return None;
+        }
+        let dst_real = self.signal_table.get(dst_id).is_some_and(|v| v.is_real);
+        let src_real = self.signal_table.get(src_id).is_some_and(|v| v.is_real);
+        if dst_real != src_real {
+            return None;
+        }
+        Some(src_id)
     }
 }

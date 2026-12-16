@@ -496,6 +496,36 @@ impl Ctx<'_> {
                     && self.members_of(n).is_some()
                 {
                     ident(&self.scalar_of(n, self.sel), e.span)
+                } else if let ExprKind::Index { expr: arr, index } = &e.kind
+                    && let Some(n) = bare_name(arr)
+                    && let Some(Kind::Array(ms, _)) = self.names.get(n)
+                    && ms.iter().any(|(m, _)| m == self.sel)
+                {
+                    let mut idx = (**index).clone();
+                    self.expr(&mut idx)?;
+                    Expression::new(
+                        ExprKind::Index {
+                            expr: Box::new(ident(&leaf(n, self.sel), arr.span)),
+                            index: Box::new(idx),
+                        },
+                        e.span,
+                    )
+                } else if let ExprKind::Ident(h) = &e.kind
+                    && h.root.is_none()
+                    && h.path.len() == 1
+                    && h.path[0].selects.len() == 1
+                    && let Some(Kind::Array(ms, _)) = self.names.get(h.path[0].name.name.as_str())
+                    && ms.iter().any(|(m, _)| m == self.sel)
+                {
+                    let mut idx = h.path[0].selects[0].clone();
+                    self.expr(&mut idx)?;
+                    Expression::new(
+                        ExprKind::Index {
+                            expr: Box::new(ident(&leaf(&h.path[0].name.name, self.sel), e.span)),
+                            index: Box::new(idx),
+                        },
+                        e.span,
+                    )
                 } else {
                     let parts = split_value(e, self.ret, (self.replication_allowed)(self.ret))?;
                     let i = self.ret.iter().position(|(m, _)| m == self.sel)?;
