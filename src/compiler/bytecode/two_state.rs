@@ -2253,6 +2253,11 @@ pub fn lower_two_state(
     // Constant value per register (from LoadConst), for folding const-index
     // array writes into static element stores. Cleared on any redefinition.
     let mut rc: Vec<Option<u64>> = vec![None; cb.num_regs as usize];
+    // Own-width bit pattern of a register holding a NEGATIVE signed
+    // constant (`rc` stays None for it, see `LoadConst`). Only a widening
+    // `Resize` reads it, to sign-extend the constant at lowering time;
+    // cleared wherever `rc` is.
+    let mut rneg: Vec<Option<u64>> = vec![None; cb.num_regs as usize];
     // §6.11.1 signedness per register. Registers stay unsigned bit patterns;
     // the flag only decides (a) which relational compares are signed and
     // (b) where an implicit widening would have to sign-extend — `mn!`
@@ -2593,6 +2598,7 @@ pub fn lower_two_state(
             }
             def_tc[r] = tcount[cur_i];
             rc[r] = None;
+            rneg[r] = None;
             xc[r] = None;
             if um_join[r] {
                 um_join[r] = false;
@@ -2678,6 +2684,7 @@ pub fn lower_two_state(
             for r in 0..rc.len() {
                 if last_def[r] >= ins_i {
                     rc[r] = None;
+                    rneg[r] = None;
                     wfill[r] = None;
                 }
             }
@@ -2733,6 +2740,7 @@ pub fn lower_two_state(
             for r in 0..rc.len() {
                 if walk_def[r] > branch {
                     rc[r] = None;
+                    rneg[r] = None;
                     wfill[r] = None;
                 }
             }
@@ -3009,12 +3017,37 @@ pub fn lower_two_state(
                     let m = ts_mask(k.width);
                     xc[*d as usize] = Some((v & m, x & m));
                     xc_live.push(*d);
-                } else {
-                    let v = clean_const(k)?;
+                } else if let Some(v) = clean_const(k) {
                     def!(rw, *d, k.width);
                     rc[*d as usize] = Some(v);
                     sg[*d as usize] = k.is_signed;
                     out.push(TsInsn::Const { d: *d as u16, v });
+                } else if k.is_signed && k.width > 0 && k.width <= 64 && !k.is_real && !k.is_fill {
+                    // A NEGATIVE signed constant (`-1`, `-32'sd5`, §5.7.1):
+                    // the register holds its own-width two's-complement bit
+                    // pattern, tagged signed and with NO known constant — the
+                    // exact state a load of a signed variable holding the
+                    // same value leaves (`LoadSig` above). Every consumer
+                    // then treats it as possibly negative: a widening of it
+                    // gates on `mn!` (sign extension, §11.8.2), signed
+                    // compares and `>>>` read the sign from the MSB, and a
+                    // store into a wider target gates too. Constant folds
+                    // that read `rc` (array indices, casez patterns, const
+                    // concatenations) do not see it, so they keep bailing
+                    // exactly as before.
+                    let (raw, x) = k.raw_bits();
+                    if x != 0 {
+                        gate!("x-const signed/real");
+                    }
+                    def!(rw, *d, k.width);
+                    sg[*d as usize] = true;
+                    rneg[*d as usize] = Some(raw & ts_mask(k.width));
+                    out.push(TsInsn::Const {
+                        d: *d as u16,
+                        v: raw & ts_mask(k.width),
+                    });
+                } else {
+                    gate!("constant not two-state");
                 }
             }
             Insn::LoadSignalBit(d, sig, idx) => {
@@ -3505,8 +3538,21 @@ pub fn lower_two_state(
                     gate!("wide operand (negate)");
                 }
                 let s_sg = sg[*s as usize];
+                // `-8'sd1` compiles to the negation of a positive constant:
+                // note the (negative, signed) result like a negative
+                // constant load, so a widening `Resize` can sign-extend it.
+                let known = rc[*s as usize];
                 def!(rw, *d, w);
                 sg[*d as usize] = s_sg;
+                if let Some(v) = known
+                    && s_sg
+                    && w > 0
+                {
+                    let r = v.wrapping_neg() & ts_mask(w);
+                    if (r >> (w - 1)) & 1 == 1 {
+                        rneg[*d as usize] = Some(r);
+                    }
+                }
                 out.push(TsInsn::Negate {
                     d: *d as u16,
                     s: *s as u16,
@@ -3987,7 +4033,31 @@ pub fn lower_two_state(
                     }
                     continue;
                 }
-                let v = clean_const(k)?;
+                // A negative signed constant operand (`x == -1`, `x + -3`)
+                // is its own-width bit pattern. Every kind here (xor, and,
+                // or, add, sub, mul, equality) is exact on that pattern at
+                // the result width unless the constant itself must be
+                // sign-extended — narrower than the result in a signed
+                // expression (§11.8.2). In an unsigned expression
+                // (`sg[s]` clear) it zero-extends (§11.8.1), which is what
+                // the pattern does.
+                let v = match clean_const(k) {
+                    Some(v) => v,
+                    None if k.is_signed
+                        && !k.is_real
+                        && !k.is_fill
+                        && k.width > 0
+                        && k.width <= 64
+                        && (k.width >= w || !sg[*s as usize]) =>
+                    {
+                        let (raw, x) = k.raw_bits();
+                        if x != 0 {
+                            gate!("x-const signed/real");
+                        }
+                        raw & ts_mask(k.width)
+                    }
+                    None => gate!("negative constant widened (binop-const)"),
+                };
                 let both_sg = sg[*s as usize] && k.is_signed;
                 if both_sg && w < k.width && mn!(*s) {
                     gate!("signed widening (binop-const)");
@@ -4128,6 +4198,23 @@ pub fn lower_two_state(
                     gate!("bare bail at bytecode.rs:15697");
                 }
                 if *w > cur && mn!(*r) {
+                    // A known negative constant sign-extends here, at
+                    // lowering time (§11.8.2): the register is redefined to
+                    // the constant's pattern at the new width.
+                    if let Some(k) = rneg[*r as usize]
+                        && *w <= 64
+                        && cur > 0
+                    {
+                        let ext = (k | !ts_mask(cur)) & ts_mask(*w);
+                        out.push(TsInsn::Const {
+                            d: *r as u16,
+                            v: ext,
+                        });
+                        rw[*r as usize] = Some(*w);
+                        def_tc[*r as usize] = tcount[cur_i];
+                        rneg[*r as usize] = Some(ext);
+                        continue;
+                    }
                     gate!("signed widening (resize)");
                 }
                 if *w > 64 {
