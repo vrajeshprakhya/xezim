@@ -5591,6 +5591,13 @@ impl Simulator {
                 }
             }
         }
+        // Static domains: pending shadow NBAs precede everything queued in
+        // this window. With nothing else queued they commit on their own
+        // below; otherwise they become the front `nba_fast` entries first.
+        if !self.sd.pend.is_empty() && (!self.nba_fast.is_empty() || !self.nba_queue.is_empty())
+        {
+            self.sd_materialize();
+        }
         // JIT Stage 4 Path C1: drain any JIT-emitted inline NBA writes
         // into nba_fast BEFORE clearing the per-window index, so
         // partial-bit follow-ups (NbaAssignRange) see them.
@@ -5601,6 +5608,9 @@ impl Simulator {
             self.nba_queued_partial_ids.clear();
         }
         self.nba_queue_noted = 0;
+        if !self.sd.pend.is_empty() {
+            self.sd_commit_pending();
+        }
         let mut nba = std::mem::take(&mut self.nba_fast);
 
         if self.nba_own_ranges.is_empty() {
@@ -6072,7 +6082,7 @@ impl Simulator {
     /// macro's remaining steps, in its order: the x-plane byte and inline
     /// mirror, the armed clocked readers, the store, `write_sig_done!`.
     #[inline(always)]
-    fn write_sig_changed_inline(&mut self, id: usize, val: Value, nv: u64, nx: u64) {
+    pub(super) fn write_sig_changed_inline(&mut self, id: usize, val: Value, nv: u64, nx: u64) {
         if id < self.signal_has_xz.len() {
             self.signal_has_xz[id] = u8::from(nx != 0);
         }

@@ -375,7 +375,7 @@ impl Simulator {
             if self.vpi_cb_mask & vpi_cb::m(vpi_cb::CB_NBA_SYNCH) != 0 {
                 self.vpi_nba_synch();
             }
-            if !self.nba_fast.is_empty()
+            if !self.nba_fast_empty()
             || !self.nba_queue.is_empty()
             // §15.5.2: a bare `->>` (deferred trigger) must flush with the NBA
             // region even when no NBA DATA is queued.

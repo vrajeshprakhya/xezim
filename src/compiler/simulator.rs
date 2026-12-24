@@ -948,6 +948,7 @@ mod enum_receivers;
 mod event_waiters;
 mod event_loop;
 mod stall_progress;
+mod static_domain;
 mod delayed_queue;
 mod expression_types;
 mod expressions;
@@ -5223,6 +5224,10 @@ pub struct Simulator {
     /// `nba_fast` entries of `nba_own_ranges` that another process then
     /// merged an NBA into: they commit as nobody's own.
     nba_own_taint: Vec<u32>,
+    /// Static domains (`XEZIM_STATIC_DOMAIN=1`): members, shadow NBAs and
+    /// the owned comb queue (`static_domain.rs`).
+    #[serde(skip)]
+    sd: static_domain::StaticDomain,
     /// Edge blocks whose work was folded into a merged block: their
     /// sensitivities are cleared, so they never fire again. The skip census
     /// must ignore them wholesale — counting their ORIGINAL statement's

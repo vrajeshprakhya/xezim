@@ -381,6 +381,57 @@ impl Simulator {
         compiled: &super::bytecode::CompiledBlock,
         edge: bool,
     ) -> bool {
+        if !self.ts_lower_slot(eidx, compiled, edge) {
+            return false;
+        }
+        let slots = if edge { &self.ts_edge } else { &self.ts_comb };
+        let TsSlot::Yes(ts) = &slots[eidx] else {
+            return false;
+        };
+        let ts = std::sync::Arc::clone(ts);
+        self.ts_cur_eidx = if edge { u32::MAX } else { eidx as u32 };
+        let ok = self.ts_guard_and_exec(&ts);
+        if !ok && self.ts_last_xbail {
+            self.ts_xbail_note(if edge { 2 } else { 1 }, eidx);
+        }
+        if !ok && self.ts_exec_aborted {
+            let counts = if edge {
+                &mut self.ts_edge_abortn
+            } else {
+                &mut self.ts_comb_abortn
+            };
+            if eidx >= counts.len() {
+                counts.resize(eidx + 1, 0);
+            }
+            counts[eidx] = counts[eidx].saturating_add(1);
+            if counts[eidx] >= TS_ABORT_DEMOTE {
+                let slots = if edge {
+                    &mut self.ts_edge
+                } else {
+                    &mut self.ts_comb
+                };
+                slots[eidx] = TsSlot::No;
+                if edge {
+                    if let Some(h) = self.ts_edge_hdr.get_mut(eidx) {
+                        h.len_kind = 0;
+                    }
+                }
+            }
+        }
+        ok
+    }
+
+    /// Lower block `eidx` (an edge block when `edge`, else a comb entry) to
+    /// a two-state stream once, filling its slot (and, for an edge block,
+    /// its arena header). False when two-state execution is switched off
+    /// (`XEZIM_TWO_STATE=0`). Run lazily at a block's first evaluation, and
+    /// eagerly for every edge block by the static-domain build.
+    pub(super) fn ts_lower_slot(
+        &mut self,
+        eidx: usize,
+        compiled: &super::bytecode::CompiledBlock,
+        edge: bool,
+    ) -> bool {
         use std::sync::OnceLock;
         static ON: OnceLock<bool> = OnceLock::new();
         if !*ON.get_or_init(|| !matches!(std::env::var("XEZIM_TWO_STATE").as_deref(), Ok("0"))) {
@@ -458,41 +509,7 @@ impl Simulator {
                 self.bit_sens_pending.push(eidx as u32);
             }
         }
-        let slots = if edge { &self.ts_edge } else { &self.ts_comb };
-        let TsSlot::Yes(ts) = &slots[eidx] else {
-            return false;
-        };
-        let ts = std::sync::Arc::clone(ts);
-        self.ts_cur_eidx = if edge { u32::MAX } else { eidx as u32 };
-        let ok = self.ts_guard_and_exec(&ts);
-        if !ok && self.ts_last_xbail {
-            self.ts_xbail_note(if edge { 2 } else { 1 }, eidx);
-        }
-        if !ok && self.ts_exec_aborted {
-            let counts = if edge {
-                &mut self.ts_edge_abortn
-            } else {
-                &mut self.ts_comb_abortn
-            };
-            if eidx >= counts.len() {
-                counts.resize(eidx + 1, 0);
-            }
-            counts[eidx] = counts[eidx].saturating_add(1);
-            if counts[eidx] >= TS_ABORT_DEMOTE {
-                let slots = if edge {
-                    &mut self.ts_edge
-                } else {
-                    &mut self.ts_comb
-                };
-                slots[eidx] = TsSlot::No;
-                if edge {
-                    if let Some(h) = self.ts_edge_hdr.get_mut(eidx) {
-                        h.len_kind = 0;
-                    }
-                }
-            }
-        }
-        ok
+        true
     }
 
     /// Per-eval guards + execution: no forces (stores bypass force
@@ -4289,7 +4306,11 @@ impl Simulator {
                         // X base composes instead of aborting.
                         let id = *sig as usize;
                         let (src_v, src_x) = (r!(*s) & mask, 0u64);
-                        if let Some(i) = self.nba_slot(id) {
+                        // A static-domain member: only a range covering the
+                        // whole signal reaches here (`sd_insn_reason`).
+                        if self.sd.shadow {
+                            self.sd_shadow_store(id, src_v, *hi + 1);
+                        } else if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
                             let (base_v, base_x) = target.raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(
@@ -5128,6 +5149,10 @@ impl Simulator {
         if is_packed_id(id) {
             let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
             self.queue_packed_nba(id, v & mask, 0);
+            return;
+        }
+        if self.sd.shadow {
+            self.sd_shadow_store(id, v, w);
             return;
         }
         if let Some(i) = self.nba_slot(id) {
@@ -6090,7 +6115,11 @@ impl Simulator {
                         // X base composes instead of aborting.
                         let id = *sig as usize;
                         let (src_v, src_x) = ((*rp.add(*s as usize)) & mask, 0u64);
-                        if let Some(i) = self.nba_slot(id) {
+                        // A static-domain member: only a range covering the
+                        // whole signal reaches here (`sd_insn_reason`).
+                        if self.sd.shadow {
+                            self.sd_shadow_store(id, src_v, *hi + 1);
+                        } else if let Some(i) = self.nba_slot(id) {
                             let target = &mut self.nba_fast[i].value;
                             let (base_v, base_x) = target.raw_bits_fast();
                             let (new_v, new_x) = Self::compose_inline_range_bits(

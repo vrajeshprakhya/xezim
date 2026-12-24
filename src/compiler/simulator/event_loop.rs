@@ -553,7 +553,7 @@ impl Simulator {
                 self.drain_condition_waiters(true, false);
                 self.in_edge_cont = __prev_edge_cont;
             }
-            if self.nba_fast.is_empty()
+            if self.nba_fast_empty()
                 && self.nba_queue.is_empty()
                 && self.packed_nba.is_empty()
                 && self.packed_wide_nba.is_empty()
@@ -572,6 +572,16 @@ impl Simulator {
             self.apply_nba();
             if let Some(t) = t0 {
                 t_nba += t.elapsed().as_nanos() as u64;
+            }
+            if self.sd_comb_queued() {
+                // The comb entries a static domain's commit reached run
+                // first, as this settle would run them; what is left is
+                // often only their outputs, which nothing in the settle
+                // reads.
+                self.sd_settle_start();
+                if self.dirty_any && self.settle_is_trivial() {
+                    self.settle_trivially();
+                }
             }
             if self.dirty_any {
                 let t0 = self.profile_timing.then(std::time::Instant::now);
@@ -592,7 +602,7 @@ impl Simulator {
                 t_edges += t.elapsed().as_nanos() as u64;
             }
             if self.prof_edges_fired == edges_before
-                && self.nba_fast.is_empty()
+                && self.nba_fast_empty()
                 && self.nba_queue.is_empty()
                 && self.packed_nba.is_empty()
                 && self.packed_wide_nba.is_empty()
@@ -610,7 +620,7 @@ impl Simulator {
         // because nothing ever said so. Report it like the other delta-loop
         // detectors and stop. The pending targets ARE the feedback signals.
         if (cycling || (self.cascade_limit_explicit && cascade_iter >= cascade_limit))
-            && !(self.nba_fast.is_empty()
+            && !(self.nba_fast_empty()
                 && self.nba_queue.is_empty()
                 && self.packed_nba.is_empty()
                 && self.packed_wide_nba.is_empty()
@@ -1870,7 +1880,7 @@ impl Simulator {
                 }
             }
             if !pre_inactive
-                && (!self.nba_fast.is_empty()
+                && (!self.nba_fast_empty()
                     || !self.nba_queue.is_empty()
                     // §15.5.2: a bare `->>` (deferred trigger) must flush with the
                     // NBA region even when no NBA DATA is queued.
@@ -1970,7 +1980,7 @@ impl Simulator {
     fn quiet_resume_tick_ok(&self, trace_loop: bool) -> bool {
         !self.dirty_any
             && self.changed_edge_pos.is_empty()
-            && self.nba_fast.is_empty()
+            && self.nba_fast_empty()
             && self.nba_queue.is_empty()
             && self.packed_nba.is_empty()
             && self.packed_wide_nba.is_empty()
@@ -2117,7 +2127,7 @@ impl Simulator {
             && self.event_queue.next_time() != Some(self.time)
             && !self.dirty_any
             && self.edge_exec_wrote.is_empty()
-            && self.nba_fast.is_empty()
+            && self.nba_fast_empty()
             && self.nba_queue.is_empty()
             && self.packed_nba.is_empty()
             && self.packed_wide_nba.is_empty()
@@ -2160,7 +2170,7 @@ impl Simulator {
             && self.event_queue.next_time() != Some(self.time)
             && (!self.dirty_any || self.settle_is_trivial())
             && self.edge_exec_wrote.is_empty()
-            && self.nba_fast.is_empty()
+            && self.nba_fast_empty()
             && self.nba_queue.is_empty()
             && self.packed_nba.is_empty()
             && self.packed_wide_nba.is_empty()
@@ -2535,7 +2545,7 @@ impl Simulator {
             // Time 0 rescans every edge (`check_edges_pass`), so it keeps the
             // order below.
             if self.time > 0
-                && (!self.nba_fast.is_empty()
+                && (!self.nba_fast_empty()
                     || !self.nba_queue.is_empty()
                     || !self.packed_nba.is_empty()
                     || !self.packed_wide_nba.is_empty()
@@ -2586,7 +2596,7 @@ impl Simulator {
                 return;
             }
         }
-        if !self.nba_fast.is_empty()
+        if !self.nba_fast_empty()
             || !self.nba_queue.is_empty()
             // §15.5.2: a bare `->>` (deferred trigger) must flush with the NBA
             // region even when no NBA DATA is queued.
@@ -3017,6 +3027,11 @@ impl Simulator {
         // Memoized "every awaited signal has no live driver" (a static property
         // of the design). `None` until first computed for the current window.
         let mut wd_all_dead: Option<bool> = None;
+        // Static domains decide their members before the flop-gating state:
+        // a member is never gateable.
+        if !self.checkpoint_restored {
+            self.sd_build();
+        }
         // O1 flop-fire skip is default-ON (correct-by-construction snapshot
         // compare; ~1.1-1.6x on c910). Set XEZIM_EVENT_EDGE=0 to disable.
         let event_skip = std::env::var("XEZIM_EVENT_EDGE").ok().as_deref() != Some("0");
@@ -3368,7 +3383,7 @@ impl Simulator {
                 None
             };
             let next_delayed = self.next_delayed_time();
-            let next_nba_time = if !self.nba_fast.is_empty()
+            let next_nba_time = if !self.nba_fast_empty()
                 || !self.nba_queue.is_empty()
                 || !self.packed_nba.is_empty()
                 || !self.packed_wide_nba.is_empty()
@@ -3574,6 +3589,7 @@ impl Simulator {
                 eprintln!("[INLINE_BITS] final invariant clean ({} iters)", iters);
             }
         }
+        self.sd_report_runtime();
         // PerTickAccum → local vars for the existing PROF print code.
         let t_settle = accum.t_settle;
         let t_edges = accum.t_edges;

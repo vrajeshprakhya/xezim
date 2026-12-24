@@ -966,6 +966,14 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "XEZIM_STALL_LIMIT",
         "Scheduling: zero-delay activations per process before the stall guard trips; unset: progress-aware (trips only when a window changes no state), set: hard cap, 0 disables",
     ),
+    (
+        "XEZIM_STATIC_DOMAIN",
+        "Scheduling: static domains, slice 1 (1 enables): plain two-state flop blocks queue their NBAs in shadow slots committed in one pass, and the comb entries they alone feed are evaluated by the domain",
+    ),
+    (
+        "XEZIM_STATIC_DOMAIN_STATS",
+        "Census: static-domain eligibility of every edge block and the run's domain counters on stderr (1; 2 also lists each clocked block)",
+    ),
     ("XEZIM_STUCK_CLOCK", "Stuck-clock detector: enable (0/1)"),
     (
         "XEZIM_STUCK_CLOCK_EDGES",

@@ -1144,7 +1144,7 @@ impl Simulator {
         if ran_any
             && (wrote_signals
                 || store_writes() != store_writes_before
-                || !self.nba_fast.is_empty()
+                || !self.nba_fast_empty()
                 || !self.nba_queue.is_empty()
                 || !self.pending_nba_triggers.is_empty()
                 || !self.packed_nba.is_empty()
@@ -1470,7 +1470,7 @@ impl Simulator {
             && !self.vpi_synch_due()
             && !self.vpi_put_due()
             && self.event_queue.next_time() != Some(self.time)
-            && self.nba_fast.is_empty()
+            && self.nba_fast_empty()
             && self.nba_queue.is_empty()
             && self.packed_nba.is_empty()
             && self.packed_wide_nba.is_empty()

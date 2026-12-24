@@ -1484,6 +1484,149 @@ impl Simulator {
         }
     }
 
+    /// The signals edge block `bi` writes, the bit span it claims of each,
+    /// and the whole arrays it writes as `(first_id, len)` ranges: the
+    /// writer census of `build_event_measure_state` and of the static
+    /// domains (`static_domain.rs`). Compiled ids where the bytecode has
+    /// them; the AST write set for an uncompiled or opaque block.
+    pub(super) fn edge_block_write_claims(
+        &self,
+        bi: usize,
+        top_prefix: &str,
+    ) -> (HashSet<usize>, Vec<(usize, u32, u32)>, Vec<(usize, usize)>) {
+        use super::bytecode::Insn;
+        let whole_hi = |widths: &[u32], id: usize| -> u32 {
+            widths.get(id).copied().unwrap_or(1).saturating_sub(1)
+        };
+        let block = &self.edge_blocks[bi];
+        let mut claim_writes: HashSet<usize> = HashSet::default();
+        let mut claim_spans: Vec<(usize, u32, u32)> = Vec::new();
+        let mut claim_arrays: Vec<(usize, usize)> = Vec::new();
+        let mut needs_ast = self.compiled_edge_blocks[bi].is_none();
+        if let Some(cb) = &self.compiled_edge_blocks[bi] {
+            for insn in &cb.instructions {
+                match insn {
+                    Insn::NbaAssign(id, ..) => {
+                        let id = *id as usize;
+                        claim_writes.insert(id);
+                        claim_spans.push((id, 0, whole_hi(&self.signal_widths, id)));
+                    }, Insn::NbaAssignConst(b_nba_assign_const) => { let (id, _, _) = (&b_nba_assign_const.signal_id, &b_nba_assign_const.val, &b_nba_assign_const.width); {
+                        let id = *id as usize;
+                        claim_writes.insert(id);
+                        claim_spans.push((id, 0, whole_hi(&self.signal_widths, id)));
+                    } }, Insn::NbaAssignArrayRead(b_nba_assign_array_read) => { let (id, _, _, _) = (&b_nba_assign_array_read.dst_sig, &b_nba_assign_array_read.array, &b_nba_assign_array_read.idx_sig, &b_nba_assign_array_read.width); {
+                        let id = *id as usize;
+                        claim_writes.insert(id);
+                        claim_spans.push((id, 0, whole_hi(&self.signal_widths, id)));
+                    } }, Insn::BlockingAssign(id, ..) => {
+                        let id = *id as usize;
+                        claim_writes.insert(id);
+                        claim_spans.push((id, 0, whole_hi(&self.signal_widths, id)));
+                    }, Insn::NbaAssignRangeDyn(b_nba_assign_range_dyn) => { let (id, _, _, _) = (&b_nba_assign_range_dyn.signal_id, &b_nba_assign_range_dyn.hi_reg, &b_nba_assign_range_dyn.lo_reg, &b_nba_assign_range_dyn.value_reg); {
+                        let id = *id as usize;
+                        claim_writes.insert(id);
+                        claim_spans.push((id, 0, whole_hi(&self.signal_widths, id)));
+                    } }, Insn::NbaAssignBitDyn(id, ..) => {
+                        let id = *id as usize;
+                        claim_writes.insert(id);
+                        claim_spans.push((id, 0, whole_hi(&self.signal_widths, id)));
+                    }, Insn::BlockingAssignRangeDyn(b_blocking_assign_range_dyn) => { let (id, _, _, _) = (&b_blocking_assign_range_dyn.signal_id, &b_blocking_assign_range_dyn.hi_reg, &b_blocking_assign_range_dyn.lo_reg, &b_blocking_assign_range_dyn.value_reg); {
+                        let id = *id as usize;
+                        claim_writes.insert(id);
+                        claim_spans.push((id, 0, whole_hi(&self.signal_widths, id)));
+                    } }, Insn::BlockingAssignBitDyn(id, ..) => {
+                        let id = *id as usize;
+                        claim_writes.insert(id);
+                        claim_spans.push((id, 0, whole_hi(&self.signal_widths, id)));
+                    }
+                    Insn::NbaAssignRange(b_nba_assign_range) => { let (id, hi, lo, _) = (&b_nba_assign_range.signal_id, &b_nba_assign_range.hi, &b_nba_assign_range.lo, &b_nba_assign_range.value_reg); {
+                        let id = *id as usize;
+                        claim_writes.insert(id);
+                        claim_spans.push((id, *lo.min(hi), *lo.max(hi)));
+                    } }, Insn::BlockingAssignRange(b_blocking_assign_range) => { let (id, hi, lo, _) = (&b_blocking_assign_range.signal_id, &b_blocking_assign_range.hi, &b_blocking_assign_range.lo, &b_blocking_assign_range.value_reg); {
+                        let id = *id as usize;
+                        claim_writes.insert(id);
+                        claim_spans.push((id, *lo.min(hi), *lo.max(hi)));
+                    } }
+                    // §9.4.5: a delayed NBA writes its whole target, as
+                    // the statement fallback it replaces did through the
+                    // AST census.
+                    Insn::NbaAssignDelayedReg(d) => {
+                        let id = d.signal_id as usize;
+                        claim_writes.insert(id);
+                        claim_spans.push((id, 0, whole_hi(&self.signal_widths, id)));
+                    }
+                    Insn::StmtFallback(..)
+                    | Insn::EvalExprFallback(..)
+                    | Insn::QueuePop(..)
+                    | Insn::StoreDynElem(..)
+                    | Insn::NbaAssignArray(..)
+                    | Insn::BlockingAssignArray(..)
+                    | Insn::NbaAssignArrayRange(..)
+                    | Insn::BlockingAssignArrayRange(..) => {
+                        needs_ast = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Compiled signal ids avoid another hierarchical AST walk for
+        // ordinary flops. Keep interpreted writers in the census too.
+        if needs_ast {
+            // Only the WRITE set is used here, and a whole-array write is
+            // a contiguous id range: collecting element names (and read
+            // names that are then dropped) cost 33 s on a c906 SoC, all of
+            // it in `String` building and hashing for the SRAM models.
+            let mut writes = HashSet::default();
+            let mut arrays: HashSet<String> = HashSet::default();
+            Self::collect_stmt_rw(
+                &block.stmt,
+                &self.module,
+                None,
+                &mut writes,
+                Some(&mut arrays),
+            );
+            for name in writes {
+                if let Some(id) = self.resolve_read_name(&name, &top_prefix) {
+                    claim_writes.insert(id);
+                    // A name carries no slice, so it claims every bit.
+                    claim_spans.push((id, 0, whole_hi(&self.signal_widths, id)));
+                }
+            }
+            for name in arrays {
+                let ids = self
+                    .array_first_id
+                    .get(name.as_str())
+                    .or_else(|| {
+                        self.array_first_id
+                            .get(format!("{}{}", top_prefix, name).as_str())
+                    })
+                    .copied();
+                match ids {
+                    Some((first, lo, hi)) => {
+                        let len = ((hi - lo).max(0) as usize).saturating_add(1);
+                        claim_arrays.push((first, len));
+                    }
+                    // Not a dense array after all: fall back to the
+                    // per-element names, which is what this path did
+                    // before, so the writer census stays exact.
+                    None => {
+                        if let Some((lo, hi, _)) = self.array_bounds_opt(&name) {
+                            for i in lo..=hi {
+                                if let Some(id) = self
+                                    .resolve_read_name(&format!("{}[{}]", name, i), &top_prefix)
+                                {
+                                    claim_writes.insert(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (claim_writes, claim_spans, claim_arrays)
+    }
+
     pub(super) fn build_event_measure_state(&mut self) {
         use super::bytecode::Insn;
         let nb = self.compiled_edge_blocks.len();
@@ -1522,135 +1665,17 @@ impl Simulator {
             v.resize(nb, false);
             v
         };
-        for (bi, block) in self.edge_blocks.iter().enumerate().take(nb) {
+        for bi in 0..self.edge_blocks.len().min(nb) {
             if retired[bi] {
                 // Folded into a merged block, which already carries these
                 // writes; counting them again would give every merged output
                 // a second driver.
                 continue;
             }
-            let mut needs_ast = self.compiled_edge_blocks[bi].is_none();
-            if let Some(cb) = &self.compiled_edge_blocks[bi] {
-                for insn in &cb.instructions {
-                    match insn {
-                        Insn::NbaAssign(id, ..) => {
-                            let id = *id as usize;
-                            block_writes[bi].insert(id);
-                            block_spans[bi].push((id, 0, whole_hi(&self.signal_widths, id)));
-                        }, Insn::NbaAssignConst(b_nba_assign_const) => { let (id, _, _) = (&b_nba_assign_const.signal_id, &b_nba_assign_const.val, &b_nba_assign_const.width); {
-                            let id = *id as usize;
-                            block_writes[bi].insert(id);
-                            block_spans[bi].push((id, 0, whole_hi(&self.signal_widths, id)));
-                        } }, Insn::NbaAssignArrayRead(b_nba_assign_array_read) => { let (id, _, _, _) = (&b_nba_assign_array_read.dst_sig, &b_nba_assign_array_read.array, &b_nba_assign_array_read.idx_sig, &b_nba_assign_array_read.width); {
-                            let id = *id as usize;
-                            block_writes[bi].insert(id);
-                            block_spans[bi].push((id, 0, whole_hi(&self.signal_widths, id)));
-                        } }, Insn::BlockingAssign(id, ..) => {
-                            let id = *id as usize;
-                            block_writes[bi].insert(id);
-                            block_spans[bi].push((id, 0, whole_hi(&self.signal_widths, id)));
-                        }, Insn::NbaAssignRangeDyn(b_nba_assign_range_dyn) => { let (id, _, _, _) = (&b_nba_assign_range_dyn.signal_id, &b_nba_assign_range_dyn.hi_reg, &b_nba_assign_range_dyn.lo_reg, &b_nba_assign_range_dyn.value_reg); {
-                            let id = *id as usize;
-                            block_writes[bi].insert(id);
-                            block_spans[bi].push((id, 0, whole_hi(&self.signal_widths, id)));
-                        } }, Insn::NbaAssignBitDyn(id, ..) => {
-                            let id = *id as usize;
-                            block_writes[bi].insert(id);
-                            block_spans[bi].push((id, 0, whole_hi(&self.signal_widths, id)));
-                        }, Insn::BlockingAssignRangeDyn(b_blocking_assign_range_dyn) => { let (id, _, _, _) = (&b_blocking_assign_range_dyn.signal_id, &b_blocking_assign_range_dyn.hi_reg, &b_blocking_assign_range_dyn.lo_reg, &b_blocking_assign_range_dyn.value_reg); {
-                            let id = *id as usize;
-                            block_writes[bi].insert(id);
-                            block_spans[bi].push((id, 0, whole_hi(&self.signal_widths, id)));
-                        } }, Insn::BlockingAssignBitDyn(id, ..) => {
-                            let id = *id as usize;
-                            block_writes[bi].insert(id);
-                            block_spans[bi].push((id, 0, whole_hi(&self.signal_widths, id)));
-                        }
-                        Insn::NbaAssignRange(b_nba_assign_range) => { let (id, hi, lo, _) = (&b_nba_assign_range.signal_id, &b_nba_assign_range.hi, &b_nba_assign_range.lo, &b_nba_assign_range.value_reg); {
-                            let id = *id as usize;
-                            block_writes[bi].insert(id);
-                            block_spans[bi].push((id, *lo.min(hi), *lo.max(hi)));
-                        } }, Insn::BlockingAssignRange(b_blocking_assign_range) => { let (id, hi, lo, _) = (&b_blocking_assign_range.signal_id, &b_blocking_assign_range.hi, &b_blocking_assign_range.lo, &b_blocking_assign_range.value_reg); {
-                            let id = *id as usize;
-                            block_writes[bi].insert(id);
-                            block_spans[bi].push((id, *lo.min(hi), *lo.max(hi)));
-                        } }
-                        // §9.4.5: a delayed NBA writes its whole target, as
-                        // the statement fallback it replaces did through the
-                        // AST census.
-                        Insn::NbaAssignDelayedReg(d) => {
-                            let id = d.signal_id as usize;
-                            block_writes[bi].insert(id);
-                            block_spans[bi].push((id, 0, whole_hi(&self.signal_widths, id)));
-                        }
-                        Insn::StmtFallback(..)
-                        | Insn::EvalExprFallback(..)
-                        | Insn::QueuePop(..)
-                        | Insn::StoreDynElem(..)
-                        | Insn::NbaAssignArray(..)
-                        | Insn::BlockingAssignArray(..)
-                        | Insn::NbaAssignArrayRange(..)
-                        | Insn::BlockingAssignArrayRange(..) => {
-                            needs_ast = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            // Compiled signal ids avoid another hierarchical AST walk for
-            // ordinary flops. Keep interpreted writers in the census too.
-            if needs_ast {
-                // Only the WRITE set is used here, and a whole-array write is
-                // a contiguous id range: collecting element names (and read
-                // names that are then dropped) cost 33 s on a c906 SoC, all of
-                // it in `String` building and hashing for the SRAM models.
-                let mut writes = HashSet::default();
-                let mut arrays: HashSet<String> = HashSet::default();
-                Self::collect_stmt_rw(
-                    &block.stmt,
-                    &self.module,
-                    None,
-                    &mut writes,
-                    Some(&mut arrays),
-                );
-                for name in writes {
-                    if let Some(id) = self.resolve_read_name(&name, &top_prefix) {
-                        block_writes[bi].insert(id);
-                        // A name carries no slice, so it claims every bit.
-                        block_spans[bi].push((id, 0, whole_hi(&self.signal_widths, id)));
-                    }
-                }
-                for name in arrays {
-                    let ids = self
-                        .array_first_id
-                        .get(name.as_str())
-                        .or_else(|| {
-                            self.array_first_id
-                                .get(format!("{}{}", top_prefix, name).as_str())
-                        })
-                        .copied();
-                    match ids {
-                        Some((first, lo, hi)) => {
-                            let len = ((hi - lo).max(0) as usize).saturating_add(1);
-                            block_arrays[bi].push((first, len));
-                        }
-                        // Not a dense array after all: fall back to the
-                        // per-element names, which is what this path did
-                        // before, so the writer census stays exact.
-                        None => {
-                            if let Some((lo, hi, _)) = self.array_bounds_opt(&name) {
-                                for i in lo..=hi {
-                                    if let Some(id) = self
-                                        .resolve_read_name(&format!("{}[{}]", name, i), &top_prefix)
-                                    {
-                                        block_writes[bi].insert(id);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let (w, s, a) = self.edge_block_write_claims(bi, &top_prefix);
+            block_writes[bi] = w;
+            block_spans[bi] = s;
+            block_arrays[bi] = a;
             for &id in &block_writes[bi] {
                 bump(&mut writer_counts, id);
             }
@@ -2076,6 +2101,7 @@ impl Simulator {
             }
             let shared_output = span_shared || array_shared;
             gateable[bi] = !dynamic
+                && !self.sd.member.get(bi).copied().unwrap_or(false)
                 && !opaque
                 && !shared_output
                 && !reads_clock_as_data

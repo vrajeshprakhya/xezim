@@ -4129,6 +4129,15 @@ impl Simulator {
                 if self.always_inactive_any && self.is_always_pid_inactive(block_pid) {
                     continue;
                 }
+                // A static-domain member: see the sequential loop below.
+                if self.sd.on && self.sd.member.get(bi).copied().unwrap_or(false) {
+                    if self.sd_try_member(bi) {
+                        continue;
+                    }
+                    if !self.sd.pend.is_empty() {
+                        self.sd_materialize();
+                    }
+                }
                 let t = if self.edge_block_stats_enabled {
                     Some(std::time::Instant::now())
                 } else {
@@ -4235,6 +4244,17 @@ impl Simulator {
             let block_pid = blocks[bi].pid;
             if self.always_inactive_any && self.is_always_pid_inactive(block_pid) {
                 continue;
+            }
+            // A static-domain member runs here, at its own place in the pass,
+            // with its NBAs going to shadow slots. When it cannot, it takes the
+            // ordinary path below, behind the shadows queued so far.
+            if self.sd.on && self.sd.member.get(bi).copied().unwrap_or(false) {
+                if self.sd_try_member(bi) {
+                    continue;
+                }
+                if !self.sd.pend.is_empty() {
+                    self.sd_materialize();
+                }
             }
             let needs_hint =
                 bi < self.edge_block_needs_hint.len() && self.edge_block_needs_hint[bi];

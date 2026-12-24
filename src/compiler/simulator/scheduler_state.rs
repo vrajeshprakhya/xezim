@@ -1109,6 +1109,24 @@ impl NbaFastIndex {
         }
     }
 
+    /// Move every queue index up by `k` after `k` entries were put in
+    /// front of `nba_fast` (`Simulator::sd_materialize`). The floor moves
+    /// with the entries when a slow update set it (`slow`); otherwise it
+    /// stays 0, so the new front entries take merges as queued ones would.
+    pub(super) fn shift(&mut self, k: usize, slow: bool) {
+        let k = k as u32;
+        for &id in &self.dirty_dense {
+            let e = &mut self.dense_entries[id];
+            if *e != u32::MAX {
+                *e += k;
+            }
+        }
+        for v in self.sparse_entries.values_mut() {
+            *v += k;
+        }
+        self.floor = if slow { self.floor + k } else { 0 };
+    }
+
     pub(super) fn clear(&mut self) {
         for &id in &self.dirty_dense {
             self.dense_entries[id] = u32::MAX;

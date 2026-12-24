@@ -1149,7 +1149,7 @@ impl Simulator {
                             self.fire_clock_generators();
                             self.dirty_any = true;
                         }
-                        if !self.nba_fast.is_empty()
+                        if !self.nba_fast_empty()
             || !self.nba_queue.is_empty()
             // §15.5.2: a bare `->>` (deferred trigger) must flush with the NBA
             // region even when no NBA DATA is queued.

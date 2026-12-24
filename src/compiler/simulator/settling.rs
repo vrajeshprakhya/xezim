@@ -149,6 +149,9 @@ impl Simulator {
     }
 
     pub(super) fn settle_dispatch(&mut self) {
+        if self.sd_comb_queued() {
+            self.sd_settle_start();
+        }
         if self.has_udp
             || self.has_timing_checks
             || self.proc_settle_defer
@@ -2007,6 +2010,7 @@ impl Simulator {
             && !self.settling
             && self.pending_release_ids.is_empty()
             && self.vpi_cb_mask == 0
+            && !self.sd_comb_queued()
             && if self.dirty_any {
                 self.settle_has_no_work()
             } else {

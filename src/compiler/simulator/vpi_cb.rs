@@ -871,7 +871,7 @@ impl Simulator {
         self.dirty_any
             || self.event_queue.next_time() == Some(self.time)
             || self.next_vpi_put_time().is_some_and(|tick| tick <= self.time)
-            || !self.nba_fast.is_empty()
+            || !self.nba_fast_empty()
             || !self.nba_queue.is_empty()
             || !self.inactive_queue.is_empty()
             || !self.pending_reactive.is_empty()
@@ -1052,7 +1052,7 @@ impl Simulator {
                 work |= self.vpi_fire_due(TimedSet::Nba);
             }
             work |= self.dirty_any
-                || !self.nba_fast.is_empty()
+                || !self.nba_fast_empty()
                 || !self.nba_queue.is_empty()
                 || !self.packed_nba.is_empty();
             if !work && self.vpi_cb_mask & m(CB_READ_WRITE_SYNCH) != 0 && due(&self.vpi_cb.rw) {

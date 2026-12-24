@@ -6704,6 +6704,7 @@ impl Simulator {
             nba_own_cur_start: u32::MAX,
             nba_own_ranges: Vec::new(),
             nba_own_taint: Vec::new(),
+            sd: Default::default(),
             edge_block_retired: Vec::new(),
             armed_fast_skips: 0,
             armed_shadow_checks: 0,
